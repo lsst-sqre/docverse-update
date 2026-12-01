@@ -26,14 +26,14 @@
     "tar": "^7.5.22"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.3",
-    "@types/node": "^26.6.6",
+    "@biomejs/biome": "^2.6.9",
+    "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
     "esbuild-plugin-license": "^1.2.3",
     "msw": "^2.15.0",
     "openapi-typescript": "^7.5.2",
     "typescript": "^5.7.3",
-    "vite": "^8.3.5",
+    "vite": "^8.3.8",
     "vitest": "^5.0.5"
   },
   "pnpm": {
