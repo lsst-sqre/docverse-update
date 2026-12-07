@@ -25848,12 +25848,27 @@ function parsePositiveNumber(name, fallback) {
   }
   return value;
 }
+function parseBaseUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new InputError(
+      `Input \`base-url\` must be the URL of a Docverse API, such as \`${DEFAULT_BASE_URL}\` (got "${raw}").`
+    );
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new InputError(
+      `Input \`base-url\` must be an HTTP(S) URL, such as \`${DEFAULT_BASE_URL}\` (got "${raw}").`
+    );
+  }
+  return raw.replace(/\/+$/, "");
+}
 function parseInputs(env = process.env) {
   const org = requiredString("org");
   const project = requiredString("project");
   const dir = resolve(requiredString("dir"));
-  const baseUrlRaw = optionalString("base-url") ?? DEFAULT_BASE_URL;
-  const baseUrl2 = baseUrlRaw.replace(/\/+$/, "");
+  const baseUrl2 = parseBaseUrl(optionalString("base-url") ?? DEFAULT_BASE_URL);
   let gitRef = optionalString("git-ref") ?? "";
   if (!gitRef) {
     gitRef = resolveGitRef(env);

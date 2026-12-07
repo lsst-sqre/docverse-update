@@ -88,6 +88,21 @@ describe('parseInputs', () => {
     expect(parseInputs().gitRef).toBe('feature/x');
   });
 
+  it.each([
+    ['has no scheme', 'roundtable.lsst.cloud/docverse/api', /must be the URL of a Docverse API/],
+    ['is host:port without a scheme', 'roundtable.lsst.cloud:443/docverse/api', /HTTP\(S\) URL/],
+    ['is not HTTP(S)', 'ftp://roundtable.lsst.cloud/docverse/api', /HTTP\(S\) URL/],
+  ])('rejects a base-url that %s', (_case, baseUrl, message) => {
+    setBaseInputs({ 'base-url': baseUrl });
+    try {
+      expect(() => parseInputs()).toThrow(InputError);
+      expect(() => parseInputs()).toThrow(message);
+      expect(() => parseInputs()).toThrow(baseUrl);
+    } finally {
+      delete process.env['INPUT_BASE-URL'];
+    }
+  });
+
   it('strips trailing slashes from base-url', () => {
     setBaseInputs({ 'base-url': 'https://example.test/docverse/api/' });
     process.env.GITHUB_REF_NAME = 'main';
