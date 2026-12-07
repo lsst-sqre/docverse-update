@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { AuthError } from '../src/auth.js';
 import { ApiError, DocverseClient, NetworkError, uploadTarball } from '../src/client.js';
 import { extractPublishJobs, extractUpdatedEditions } from '../src/outputs.js';
 import { pollQueueJob } from '../src/poll.js';
@@ -275,6 +276,41 @@ describe('upload flow', () => {
     await expect(
       client.getQueueJobByUrl(`${BASE_URL}/orgs/rubin/jobs/abcd`),
     ).rejects.toBeInstanceOf(NetworkError);
+  });
+
+  it('asks the token provider for the token before every request', async () => {
+    const seen: (string | null)[] = [];
+    const record = ({ request }: { request: Request }) => {
+      seen.push(request.headers.get('authorization'));
+      return HttpResponse.json(queueJob());
+    };
+    server.use(
+      http.get(`${BASE_URL}/orgs/:org/jobs/:job`, record),
+      http.get(`${BASE_URL}/followed/job`, record),
+    );
+    // A provider standing in for a TokenSource that renews between requests.
+    let minted = 0;
+    const client = new DocverseClient(BASE_URL, async () => `gt-${++minted}`, 'rubin', 'docs');
+
+    await client.getQueueJobById('abcd');
+    await client.getQueueJob(`${BASE_URL}/followed/job`);
+    await client.getQueueJobById('abcd');
+
+    expect(seen).toEqual(['Bearer gt-1', 'Bearer gt-2', 'Bearer gt-3']);
+  });
+
+  it('reports a failed token renewal as an AuthError, not a network error', async () => {
+    const renewal = new AuthError('no enabled GitHub project matches');
+    const client = new DocverseClient(
+      BASE_URL,
+      async () => {
+        throw renewal;
+      },
+      'rubin',
+      'docs',
+    );
+    await expect(client.getQueueJobById('abcd')).rejects.toBe(renewal);
+    await expect(client.getQueueJob(`${BASE_URL}/orgs/rubin/jobs/abcd`)).rejects.toBe(renewal);
   });
 
   it('reads the error body of a 404 from a followed link (unread-body invariant)', async () => {

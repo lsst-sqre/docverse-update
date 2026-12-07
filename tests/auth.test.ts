@@ -7,6 +7,7 @@ import {
   discoverGafaelfawrApiUrl,
   environmentUrl,
   exchangeGitHubToken,
+  TokenSource,
 } from '../src/auth.js';
 
 // `@actions/core` v3 ships read-only ESM exports, so `vi.spyOn(core, ...)`
@@ -117,7 +118,10 @@ describe('exchangeGitHubToken', () => {
       ),
     );
     const getIdToken = vi.fn(async () => 'id-token-jwt');
-    await expect(exchange({ getIdToken })).resolves.toBe('gt-moved');
+    await expect(exchange({ getIdToken })).resolves.toEqual({
+      token: 'gt-moved',
+      expiresIn: null,
+    });
     // The audience stays the environment's base URL wherever Gafaelfawr lives.
     expect(getIdToken).toHaveBeenCalledWith('https://example.test');
   });
@@ -140,7 +144,10 @@ describe('exchangeGitHubToken', () => {
       }),
     );
 
-    await expect(exchange({ getIdToken })).resolves.toBe('gt-minted');
+    await expect(exchange({ getIdToken })).resolves.toEqual({
+      token: 'gt-minted',
+      expiresIn: 3600,
+    });
 
     expect(getIdToken).toHaveBeenCalledWith('https://example.test');
     expect(contentType).toMatch(/^application\/x-www-form-urlencoded/);
@@ -239,5 +246,81 @@ describe('exchangeGitHubToken', () => {
   it('rejects a success response without a token', async () => {
     server.use(http.post(EXCHANGE_URL, () => HttpResponse.json({ token_type: 'Bearer' })));
     await expect(exchange()).rejects.toThrow(/without an `access_token`/);
+  });
+});
+
+describe('TokenSource', () => {
+  /** Serve `gt-1`, `gt-2`, ... from the exchange, each with this lifetime. */
+  function mintTokens(expiresIn?: number) {
+    let minted = 0;
+    server.use(
+      http.post(EXCHANGE_URL, () => {
+        minted += 1;
+        return HttpResponse.json({ access_token: `gt-${minted}`, expires_in: expiresIn });
+      }),
+    );
+    return () => minted;
+  }
+
+  function source(now: () => number) {
+    return new TokenSource({ baseUrl: BASE_URL, env: ENV, getIdToken: async () => 'jwt' }, now);
+  }
+
+  it('reuses the token until shortly before it expires, then exchanges again', async () => {
+    const minted = mintTokens(900);
+    let clock = 1_000_000;
+    const tokens = source(() => clock);
+
+    await expect(tokens.get()).resolves.toBe('gt-1');
+    clock += 839_000;
+    await expect(tokens.get()).resolves.toBe('gt-1');
+    expect(minted()).toBe(1);
+
+    // Inside the last minute of the 15-minute lifetime.
+    clock += 2_000;
+    await expect(tokens.get()).resolves.toBe('gt-2');
+    await expect(tokens.get()).resolves.toBe('gt-2');
+    expect(minted()).toBe(2);
+  });
+
+  it('shares one exchange between concurrent callers', async () => {
+    const minted = mintTokens(900);
+    const tokens = source(() => 0);
+    await expect(Promise.all([tokens.get(), tokens.get(), tokens.get()])).resolves.toEqual([
+      'gt-1',
+      'gt-1',
+      'gt-1',
+    ]);
+    expect(minted()).toBe(1);
+  });
+
+  it('keeps a token whose lifetime Gafaelfawr did not report', async () => {
+    const minted = mintTokens();
+    let clock = 0;
+    const tokens = source(() => clock);
+    await tokens.get();
+    clock += 24 * 3600 * 1000;
+    await expect(tokens.get()).resolves.toBe('gt-1');
+    expect(minted()).toBe(1);
+  });
+
+  it('reuses a token that lives for less than the renewal margin', async () => {
+    const minted = mintTokens(30);
+    let clock = 0;
+    const tokens = source(() => clock);
+    await tokens.get();
+    clock += 10_000;
+    await expect(tokens.get()).resolves.toBe('gt-1');
+    clock += 10_000;
+    await expect(tokens.get()).resolves.toBe('gt-2');
+    expect(minted()).toBe(2);
+  });
+
+  it('retries the exchange after a failed renewal', async () => {
+    rejectWith(502, { error: 'temporarily_unavailable', error_description: 'try later' });
+    const tokens = source(() => 0);
+    await expect(tokens.get()).rejects.toBeInstanceOf(AuthError);
+    mintTokens(900);
+    await expect(tokens.get()).resolves.toBe('gt-1');
   });
 });

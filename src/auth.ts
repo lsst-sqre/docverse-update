@@ -9,6 +9,8 @@ const DEFAULT_GAFAELFAWR_API_PATH = '/auth/api/v1';
 /** Token exchange route, relative to Gafaelfawr's v1 API. */
 const TOKEN_EXCHANGE_ROUTE = '/github/token';
 const DISCOVERY_TIMEOUT_MS = 10_000;
+/** How long before a token's expiry `TokenSource` replaces it. */
+const RENEWAL_MARGIN_MS = 60_000;
 const GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:token-exchange';
 const ID_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:id_token';
 
@@ -30,6 +32,13 @@ export interface TokenExchangeOptions {
   fetchImpl?: Fetch;
   /** Obtains the GitHub Actions ID token; injectable for tests. */
   getIdToken?: (audience: string) => Promise<string>;
+}
+
+/** A Gafaelfawr token and the lifetime Gafaelfawr reported for it. */
+export interface GafaelfawrToken {
+  token: string;
+  /** Seconds until the token expires, or `null` if Gafaelfawr did not say. */
+  expiresIn: number | null;
 }
 
 /**
@@ -111,7 +120,7 @@ function httpUrl(value: unknown): string | null {
  * GitHub Actions OIDC ID token (SQR-120). The returned token is registered as
  * a secret so it is masked in the job log.
  */
-export async function exchangeGitHubToken(opts: TokenExchangeOptions): Promise<string> {
+export async function exchangeGitHubToken(opts: TokenExchangeOptions): Promise<GafaelfawrToken> {
   const env = opts.env ?? process.env;
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   const getIdToken = opts.getIdToken ?? ((audience: string) => core.getIDToken(audience));
@@ -177,7 +186,60 @@ export async function exchangeGitHubToken(opts: TokenExchangeOptions): Promise<s
     );
   }
   core.setSecret(token);
-  return token;
+
+  const expiresIn = (body as { expires_in?: unknown }).expires_in;
+  return {
+    token,
+    expiresIn: typeof expiresIn === 'number' && Number.isFinite(expiresIn) ? expiresIn : null,
+  };
+}
+
+/**
+ * Supplies the Docverse token for the whole run, exchanging a new GitHub ID
+ * token for a fresh one shortly before the current one expires. The token
+ * lives only for the Gafaelfawr project's `max_lifetime`, which can be shorter
+ * than the time the action spends waiting on a build (`wait-timeout`).
+ */
+export class TokenSource {
+  private token: string | null = null;
+  /** Clock time from which the current token is replaced; `null` for never. */
+  private renewAt: number | null = null;
+  private pending: Promise<string> | null = null;
+
+  constructor(
+    private readonly opts: TokenExchangeOptions,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** The current token. Concurrent callers share a single exchange. */
+  readonly get = (): Promise<string> => {
+    if (this.token !== null && (this.renewAt === null || this.now() < this.renewAt)) {
+      return Promise.resolve(this.token);
+    }
+    this.pending ??= this.exchange().finally(() => {
+      this.pending = null;
+    });
+    return this.pending;
+  };
+
+  private async exchange(): Promise<string> {
+    const renewing = this.token !== null;
+    const requestedAt = this.now();
+    const { token, expiresIn } = await exchangeGitHubToken(this.opts);
+    this.token = token;
+    if (expiresIn === null) {
+      this.renewAt = null;
+    } else {
+      // Keep the margin within the lifetime so a very short-lived token is
+      // still reused rather than exchanged again on every request.
+      const lifetimeMs = expiresIn * 1000;
+      this.renewAt = requestedAt + lifetimeMs - Math.min(RENEWAL_MARGIN_MS, lifetimeMs / 2);
+    }
+    if (renewing) {
+      core.info('The Docverse token was about to expire; obtained a new one from Gafaelfawr.');
+    }
+    return token;
+  }
 }
 
 interface ExchangeFailure {

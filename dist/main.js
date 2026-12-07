@@ -24689,6 +24689,7 @@ var DISCOVERY_PATH = "/repertoire/discovery";
 var DEFAULT_GAFAELFAWR_API_PATH = "/auth/api/v1";
 var TOKEN_EXCHANGE_ROUTE = "/github/token";
 var DISCOVERY_TIMEOUT_MS = 1e4;
+var RENEWAL_MARGIN_MS = 6e4;
 var GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange";
 var ID_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id_token";
 var NO_PROJECT_PREFIX = "No enabled GitHub project matches";
@@ -24795,8 +24796,50 @@ async function exchangeGitHubToken(opts) {
     );
   }
   setSecret(token);
-  return token;
+  const expiresIn = body.expires_in;
+  return {
+    token,
+    expiresIn: typeof expiresIn === "number" && Number.isFinite(expiresIn) ? expiresIn : null
+  };
 }
+var TokenSource = class {
+  constructor(opts, now = Date.now) {
+    this.opts = opts;
+    this.now = now;
+  }
+  opts;
+  now;
+  token = null;
+  /** Clock time from which the current token is replaced; `null` for never. */
+  renewAt = null;
+  pending = null;
+  /** The current token. Concurrent callers share a single exchange. */
+  get = () => {
+    if (this.token !== null && (this.renewAt === null || this.now() < this.renewAt)) {
+      return Promise.resolve(this.token);
+    }
+    this.pending ??= this.exchange().finally(() => {
+      this.pending = null;
+    });
+    return this.pending;
+  };
+  async exchange() {
+    const renewing = this.token !== null;
+    const requestedAt = this.now();
+    const { token, expiresIn } = await exchangeGitHubToken(this.opts);
+    this.token = token;
+    if (expiresIn === null) {
+      this.renewAt = null;
+    } else {
+      const lifetimeMs = expiresIn * 1e3;
+      this.renewAt = requestedAt + lifetimeMs - Math.min(RENEWAL_MARGIN_MS, lifetimeMs / 2);
+    }
+    if (renewing) {
+      info("The Docverse token was about to expire; obtained a new one from Gafaelfawr.");
+    }
+    return token;
+  }
+};
 function formatExchangeError(failure) {
   const { status, repository, audience } = failure;
   const { error: error2, description } = parseOAuthError(failure.body);
@@ -25376,26 +25419,32 @@ var ApiError = class extends Error {
 var NetworkError = class extends Error {
 };
 var DocverseClient = class {
+  /**
+   * `token` is either a fixed token or a provider that is asked for the token
+   * before every request, so a token renewed during a long wait is picked up.
+   */
   constructor(baseUrl2, token, org, project, fetchImpl = globalThis.fetch) {
     this.baseUrl = baseUrl2;
-    this.token = token;
     this.org = org;
     this.project = project;
     this.fetchImpl = fetchImpl;
-    this.client = createClient({
-      baseUrl: baseUrl2,
-      headers: { Authorization: `Bearer ${token}` },
-      fetch: fetchImpl
+    this.getToken = typeof token === "string" ? async () => token : token;
+    this.client = createClient({ baseUrl: baseUrl2, fetch: fetchImpl });
+    this.client.use({
+      onRequest: async ({ request: request2 }) => {
+        request2.headers.set("Authorization", `Bearer ${await this.getToken()}`);
+        return request2;
+      }
     });
     this.errorContext = { org, project, baseUrl: baseUrl2 };
   }
   baseUrl;
-  token;
   org;
   project;
   fetchImpl;
   client;
   errorContext;
+  getToken;
   /**
    * Create a build resource. The request deliberately omits the deprecated
    * `content_hash` field: Docverse computes the build's content identity
@@ -25490,7 +25539,7 @@ var DocverseClient = class {
     return this.callApi(async () => {
       const headers = { Accept: "application/json" };
       if (sameOrigin) {
-        headers.Authorization = `Bearer ${this.token}`;
+        headers.Authorization = `Bearer ${await this.getToken()}`;
       }
       const response = await this.fetchImpl(url, { headers });
       if (!response.ok) {
@@ -25504,6 +25553,7 @@ var DocverseClient = class {
     try {
       result = await call();
     } catch (err) {
+      if (err instanceof AuthError) throw err;
       throw new NetworkError(formatNetworkError(err, this.baseUrl));
     }
     if (result.data !== void 0) {
@@ -29041,7 +29091,8 @@ async function run() {
   try {
     const inputs = parseInputs();
     info(`Uploading docs for ${inputs.org}/${inputs.project} on ref ${inputs.gitRef}`);
-    const token = await exchangeGitHubToken({ baseUrl: inputs.baseUrl });
+    const tokens = new TokenSource({ baseUrl: inputs.baseUrl });
+    await tokens.get();
     info("Obtained a Docverse token from Gafaelfawr via GitHub Actions OIDC.");
     const tarball = await createTarball(inputs.dir);
     cleanup = tarball.cleanup;
@@ -29050,7 +29101,7 @@ async function run() {
     }
     info(`Built tarball at ${tarball.path} (${tarball.sizeBytes} bytes)`);
     const annotations = detectGithubActionsAnnotations();
-    const client = new DocverseClient(inputs.baseUrl, token, inputs.org, inputs.project);
+    const client = new DocverseClient(inputs.baseUrl, tokens.get, inputs.org, inputs.project);
     const build = await client.createBuild({
       org: inputs.org,
       project: inputs.project,

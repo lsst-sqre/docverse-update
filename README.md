@@ -90,6 +90,8 @@ The action authenticates with [GitHub Actions OIDC](https://docs.github.com/en/a
 3. exchanges the ID token at Gafaelfawr's `github/token` endpoint for a short-lived [Gafaelfawr](https://gafaelfawr.lsst.io) token with the `exec:docverse` scope;
 4. uses that token, which is masked in the job log, for the Docverse API calls.
 
+The token lives only as long as the repository's Gafaelfawr project allows (one hour by default). If the run is still waiting on the build when the token is about to expire, the action repeats the exchange for a fresh one, so `wait-timeout` can be longer than the token's lifetime.
+
 The design is described in [SQR-120](https://sqr-120.lsst.io).
 
 **Requirements**

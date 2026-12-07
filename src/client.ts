@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import createOpenapiFetch from 'openapi-fetch';
 import type { components, paths } from '#generated/api-types';
 import type { BuildAnnotations } from './annotations.js';
+import { AuthError } from './auth.js';
 import type { ApiErrorContext, HttpFailure } from './errors.js';
 import { formatApiError, formatNetworkError, formatUploadError } from './errors.js';
 
@@ -12,6 +13,8 @@ export type QueueJob = components['schemas']['QueueJob'];
 export type Edition = components['schemas']['Edition'];
 
 type Fetch = typeof globalThis.fetch;
+/** Supplies the bearer token for a request; see `TokenSource` in `auth.ts`. */
+export type TokenProvider = () => Promise<string>;
 type OpenapiFetchClient = ReturnType<typeof createOpenapiFetch<paths>>;
 
 export class ApiError extends Error {
@@ -36,18 +39,28 @@ export interface CreateBuildOptions {
 export class DocverseClient {
   private readonly client: OpenapiFetchClient;
   private readonly errorContext: ApiErrorContext;
+  private readonly getToken: TokenProvider;
 
+  /**
+   * `token` is either a fixed token or a provider that is asked for the token
+   * before every request, so a token renewed during a long wait is picked up.
+   */
   constructor(
     private readonly baseUrl: string,
-    private readonly token: string,
+    token: string | TokenProvider,
     private readonly org: string,
     private readonly project: string,
     private readonly fetchImpl: Fetch = globalThis.fetch,
   ) {
-    this.client = createOpenapiFetch<paths>({
-      baseUrl,
-      headers: { Authorization: `Bearer ${token}` },
-      fetch: fetchImpl,
+    this.getToken = typeof token === 'string' ? async () => token : token;
+    this.client = createOpenapiFetch<paths>({ baseUrl, fetch: fetchImpl });
+    // Attach the bearer here, not in `callApi`, so every request made through
+    // the typed client is authenticated with the current token.
+    this.client.use({
+      onRequest: async ({ request }) => {
+        request.headers.set('Authorization', `Bearer ${await this.getToken()}`);
+        return request;
+      },
     });
     this.errorContext = { org, project, baseUrl };
   }
@@ -155,7 +168,7 @@ export class DocverseClient {
     return this.callApi<T>(async () => {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (sameOrigin) {
-        headers.Authorization = `Bearer ${this.token}`;
+        headers.Authorization = `Bearer ${await this.getToken()}`;
       }
       const response = await this.fetchImpl(url, { headers });
       if (!response.ok) {
@@ -176,6 +189,9 @@ export class DocverseClient {
     try {
       result = await call();
     } catch (err) {
+      // A failed token renewal is an authentication problem with its own
+      // diagnosis, not a failure to reach Docverse.
+      if (err instanceof AuthError) throw err;
       throw new NetworkError(formatNetworkError(err, this.baseUrl));
     }
 
