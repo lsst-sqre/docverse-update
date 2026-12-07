@@ -9,7 +9,6 @@ export interface ActionInputs {
   org: string;
   project: string;
   dir: string;
-  token: string;
   baseUrl: string;
   gitRef: string;
   alternateName: string | null;
@@ -64,14 +63,34 @@ function parsePositiveNumber(name: string, fallback: number): number {
   return value;
 }
 
+/**
+ * Validate `base-url` and strip its trailing slashes. Its origin becomes the
+ * audience of the GitHub ID token, so a value that is not an HTTP(S) URL must
+ * be rejected here rather than surface later as a confusing failure.
+ */
+function parseBaseUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new InputError(
+      `Input \`base-url\` must be the URL of a Docverse API, such as \`${DEFAULT_BASE_URL}\` (got "${raw}").`,
+    );
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new InputError(
+      `Input \`base-url\` must be an HTTP(S) URL, such as \`${DEFAULT_BASE_URL}\` (got "${raw}").`,
+    );
+  }
+  return raw.replace(/\/+$/, '');
+}
+
 export function parseInputs(env: NodeJS.ProcessEnv = process.env): ActionInputs {
   const org = requiredString('org');
   const project = requiredString('project');
   const dir = resolve(requiredString('dir'));
-  const token = requiredString('token');
 
-  const baseUrlRaw = optionalString('base-url') ?? DEFAULT_BASE_URL;
-  const baseUrl = baseUrlRaw.replace(/\/+$/, '');
+  const baseUrl = parseBaseUrl(optionalString('base-url') ?? DEFAULT_BASE_URL);
 
   let gitRef = optionalString('git-ref') ?? '';
   if (!gitRef) {
@@ -89,6 +108,14 @@ export function parseInputs(env: NodeJS.ProcessEnv = process.env): ActionInputs 
   const waitTimeoutSeconds = parsePositiveNumber('wait-timeout', DEFAULT_WAIT_TIMEOUT_SECONDS);
   const waitTimeoutMs = Math.round(waitTimeoutSeconds * 1000);
 
+  // v1 took a long-lived Gafaelfawr token here. GitHub only logs a generic
+  // "unexpected input" warning for it, so say what actually changed.
+  if (env.INPUT_TOKEN) {
+    core.warning(
+      'The `token` input is no longer used and is ignored: the action now authenticates with GitHub Actions OIDC. Remove `token` from the step, give the job the `id-token: write` permission, and delete the `DOCVERSE_TOKEN` secret once nothing else uses it.',
+    );
+  }
+
   const githubToken = optionalString('github-token');
   const commentOnPr = parseBoolean('comment-on-pr', true);
 
@@ -98,7 +125,6 @@ export function parseInputs(env: NodeJS.ProcessEnv = process.env): ActionInputs 
     org,
     project,
     dir,
-    token,
     baseUrl,
     gitRef,
     alternateName,
