@@ -33,12 +33,12 @@ No token or secret is passed: the action authenticates with GitHub Actions OIDC 
 The action performs the full upload workflow:
 
 1. Exchanges the job's GitHub OIDC ID token for a short-lived Gafaelfawr token.
-1. Tars the directory.
-2. `POST /orgs/{org}/projects/{project}/builds` to create a build resource. Docverse computes the build's content identity server-side, so no client-side digest is sent.
-3. `PUT` the tarball to the presigned URL returned by the server.
-4. `PATCH` the build with `status: uploaded` to start processing.
-5. Polls the queue job until it reaches a terminal state.
-6. Polls each `publish_edition` job until the edition is live (unless `wait-for-publish: false`).
+2. Tars the directory.
+3. `POST /orgs/{org}/projects/{project}/builds` to create a build resource. Docverse computes the build's content identity server-side, so no client-side digest is sent.
+4. `PUT` the tarball to the presigned URL returned by the server.
+5. `PATCH` the build with `status: uploaded` to start processing.
+6. Polls the queue job until it reaches a terminal state.
+7. Polls each `publish_edition` job until the edition is live (unless `wait-for-publish: false`).
 
 Build caches and VCS metadata are never uploaded: any file or directory named `.doctrees`, `.buildinfo`, `.git`, `__pycache__`, `.pytest_cache`, `.ipynb_checkpoints`, `.DS_Store`, `Thumbs.db`, `.hg`, or `.svn` is dropped from the tarball at any depth, and the step log reports how many entries were excluded. This mirrors the list the Docverse server itself strips on ingest, so a Sphinx `html/` directory can be uploaded as-is.
 
@@ -110,7 +110,7 @@ The design is described in [SQR-120](https://sqr-120.lsst.io).
 | `GitHub Actions token exchange is not available …` | `base-url` points at an environment whose Gafaelfawr does not have the token exchange enabled. |
 | `… lacks the uploader role for org …` | Authentication worked, but the bot user has no `uploader` role in the Docverse organization. |
 
-A job that calls a reusable workflow presents that reusable workflow's path in its ID token, so a project that restricts the workflow must name the reusable workflow.
+If the upload step lives in a reusable workflow, two things change. The job that *calls* the reusable workflow must also grant `id-token: write`, because a called workflow cannot be given more permissions than its caller. And the ID token presents the reusable workflow's path, so a project that restricts the workflow must name the reusable workflow, not the caller.
 
 The Gafaelfawr token is sent only to Docverse. The presigned-URL PUT to cloud storage runs without an Authorization header so the token never reaches the cloud provider.
 
@@ -245,7 +245,8 @@ Changelog fragments accumulate in `changelog.d/` as work merges, and are collect
 
 The Dependabot automation workflows authenticate as the [**Rubin Squarebot** GitHub App](https://github.com/apps/rubin-squarebot) rather than the default `GITHUB_TOKEN`. Two workflows mint a short-lived App token via [`actions/create-github-app-token`](https://github.com/actions/create-github-app-token):
 
-- **`dependabot-build.yml`** rebuilds `generated/` + `dist/` on a Dependabot PR and pushes the result back to the PR branch. The push is made with the App token (not `GITHUB_TOKEN`) so it **re-triggers CI** — a `GITHUB_TOKEN` push would not, leaving CI's `git diff --exit-code` bundle gate stuck. The build and the push are separate jobs: `rebuild-dist` runs the freshly bumped dependencies with a read-only token and no secrets, and `push-dist` mints the App token and commits the uploaded bundle without running any dependency code.- **`dependabot-auto-merge.yml`** enables squash auto-merge for patch/minor Dependabot PRs once CI is green. A `dependencies-major` label always blocks auto-merge.
+- **`dependabot-build.yml`** rebuilds `generated/` + `dist/` on a Dependabot PR and pushes the result back to the PR branch. The push is made with the App token (not `GITHUB_TOKEN`) so it **re-triggers CI** — a `GITHUB_TOKEN` push would not, leaving CI's `git diff --exit-code` bundle gate stuck. The build and the push are separate jobs: `rebuild-dist` runs the freshly bumped dependencies with a read-only token and no secrets, and `push-dist` mints the App token and commits the uploaded bundle without running any dependency code.
+- **`dependabot-auto-merge.yml`** enables squash auto-merge for patch/minor Dependabot PRs once CI is green. A `dependencies-major` label always blocks auto-merge.
 
 **Required configuration.** The App is identified by a non-sensitive client id and authenticated with a private key:
 
